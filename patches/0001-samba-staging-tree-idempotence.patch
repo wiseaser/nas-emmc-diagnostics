@@ -1,0 +1,54 @@
+Fix 1: make the samba staging-tree extraction idempotent.
+
+Problem
+-------
+The vendor's service supervisor re-runs the SMB service start script every
+~2 minutes. That script performs two very different actions:
+
+    reload                     # smbcontrol reload-config  -> cheap, non-disruptive
+    bash install.sh unzip      # re-extract a 15 MB zip -> 52 MB written to eMMC
+
+The second action is unconditional. The extracted staging tree
+(sbin/samba<version>/) is a build artifact: the running daemon executes
+/usr/local/samba4*/sbin/smbd, i.e. a *different* copy. A 300-second
+sys_enter_openat trace confirmed the staging tree is never opened at
+runtime.
+
+Net effect: ~52 MB of pointless writes to the system eMMC every 2 minutes,
+~36.8 GB/day, ~13.4 TB/year of wasted NAND endurance.
+
+Fix
+---
+Only extract when the staging tree is absent. The real update path
+(install.sh invoked *without* the "unzip" argument) removes and re-creates
+that directory itself, so it is still rebuilt whenever an actual update
+happens.
+
+Impact
+------
+No process is restarted, no configuration is reloaded differently, and
+existing SMB connections are untouched. Measured on the affected device:
+eMMC write rate 40.0 GB/day -> 1.65 GB/day.
+
+Upstream md5 of the patched file: c22540d5a02d1b0c07d0fef094113a2d
+(the vendor keeps this in service-package manifests; an OTA upgrade will
+restore the vendor version and this patch will need to be re-applied).
+
+--- a/install.sh
++++ b/install.sh
+@@ -53,7 +53,14 @@
+
+ if [ "$1" == "unzip" ]; then
+     cd ${base_dir}/sbin
+-    unzip -oq ${new_smb_zip}
++    # Idempotence guard: the staging tree is only a build artifact; the running
++    # service uses /usr/local/samba4*. Re-extracting it on every health-check
++    # cycle rewrites ~52 MB to the system eMMC for no functional gain.
++    # The real update path (install.sh without args) deletes this directory
++    # itself, so it still gets rebuilt when actually needed.
++    if [ ! -d "samba${new_smb_version}" ]; then
++        unzip -oq ${new_smb_zip}
++    fi
+     exit 0
+ fi
+

@@ -1,0 +1,4 @@
+# nothing to ignore; this repo contains only documentation, patches and one script
+*.swp
+*~
+.DS_Store

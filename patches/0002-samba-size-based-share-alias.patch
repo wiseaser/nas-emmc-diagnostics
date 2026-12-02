@@ -1,0 +1,187 @@
+Fix 2: publish a size-based alias share alongside the internal pool key.
+
+Problem
+-------
+The vendor lets the user label a storage pool with a friendly size name
+(e.g. "500GB"), stored in the user preferences table as
+
+    {"pn":[{"k":"sata12","n":"500GB"}]}
+
+...but the SMB share generator only ever emits the *internal* pool key
+("sata12"). The two naming schemes are completely disconnected: the name a
+user sees in the UI is not the name they can connect to.
+
+Consequences:
+  * A Windows drive mapping to the user-visible name breaks as soon as the
+    internal key changes.
+  * The observed failure: on 2026-12-02 00:00 the vendor restarted its
+    storage-pool services; at 00:01 it regenerated the SMB configuration and
+    dropped the stale pool key. Every client mapped to that key lost its
+    share at once (NT_STATUS_BAD_NETWORK_NAME), while other shares and the
+    web UI kept working - which makes the cause very hard to spot.
+
+Fix
+---
+After the share generator has rewritten the staged include list, publish one
+extra share per user-labelled pool, named after the label:
+
+    [sata500g-XXXXXXXXXX]   ->  /<mountpoint>/data
+
+The alias is a plain additional share. The storage-pool registry, the merged
+view and the user's data are all left untouched.
+
+IMPORTANT
+---------
+The helper MUST be called *after* the generator call. Calling it before
+means the generator overwrites the staged include list and drops the alias
+include line again - the share config file is created but never included,
+which shows up as NT_STATUS_BAD_NETWORK_NAME.
+
+Because the vendor's internal variable names differ between releases, this
+patch is shipped as a self-contained helper script plus an explicitly worded
+insertion point rather than a context diff. Adjust the path variables to
+match your device (see STEP 3).
+
+Upstream md5 of the patched file: 84548f225d672890f505dc5ef889ee34
+(the vendor keeps this in service-package manifests; an OTA upgrade will
+restore the vendor version and this patch will need to be re-applied).
+
+================================================================================
+STEP 1 - create the helper
+================================================================================
+
+cat > /usr/local/sbin/smb-size-alias.sh <<'HELPER'
+#!/bin/bash
+# Publish a size-based alias share for every user-labelled storage pool.
+#
+# The vendor's share generator only emits the internal pool key ("sata12"),
+# while the UI shows the user-assigned label ("500GB"). When the internal key
+# changes, client drive mappings break. This adds an extra alias share named
+# after the label, so a mapping to "sata500g-XXXXXXXXXX" survives.
+#
+# Called from the vendor's share-generation flow, AFTER the generator has
+# rewritten the staged include list.
+
+SERVICE_DIR="${SERVICE_DIR:-/opt/vendor/smb}"
+POOL_REGISTRY="${POOL_REGISTRY:-/tmp/vendor-pool-registry}"
+MOUNT_REGISTRY="${MOUNT_REGISTRY:-/tmp/vendor-mount-registry}"
+MERGED_VIEW="${MERGED_VIEW:-/tmp/vendor-merged-view}"
+USER_DB="${USER_DB:-/opt/vendor/db/user.db}"
+PREF_COLUMN="${PREF_COLUMN:-col4}"
+STAGED_DIR="${STAGED_DIR:-/tmp/tpl}"
+
+add_size_alias_shares() {
+    local un_tmp="$1"
+    local qcName="$2"
+    local confdir="${SERVICE_DIR}/smb.conf.d"
+    local staged="${STAGED_DIR}/${qcName}"
+
+    local labels
+    labels=$(sqlite3 "${USER_DB}" \
+        "select ${PREF_COLUMN} from user where username='${un_tmp}';" 2>/dev/null)
+    [ -z "${labels}" ] && return 0
+
+    # pool key -> mount point, aligned by position in the two registry files
+    local pool_list mnt_list
+    pool_list=$(cat "${POOL_REGISTRY}" 2>/dev/null | tr ',' '\n' | grep -o '"[^"]*"' | tr -d '"')
+    mnt_list=$(cat "${MOUNT_REGISTRY}" 2>/dev/null | sed 's/[][]//g' | tr ',' '\n' | tr -d '" ')
+
+    # the vendor masks the username for share names: keep the first 3 digits,
+    # mask the middle, keep the last 4.  e.g. 182XXXX6321
+    local masked
+    masked=$(printf '%s' "${un_tmp}" | sed -E 's/^(.{3}).*(.{4})$/\1XXXX\2/')
+
+    local k n alias key name ln idx conf inc
+    # each label object looks like {"k":"sata12","n":"500GB"}
+    echo "${labels}" | sed 's/},{/}\n{/g' | while IFS= read -r pair; do
+        k=$(printf '%s' "${pair}" | sed -n 's/.*"k":"\([^"]*\)".*/\1/p')
+        n=$(printf '%s' "${pair}" | sed -n 's/.*"n":"\([^"]*\)".*/\1/p')
+        [ -z "${k}" ] && continue
+        [ -z "${n}" ] && continue
+
+        # "500GB" -> "sata500g"
+        alias="sata$(printf '%s' "${n}" | tr '[:upper:]' '[:lower:]' | sed 's/b$//')"
+        [ "${alias}" = "${k}" ] && continue
+
+        # the pool must exist in the merged view
+        [ -d "${MERGED_VIEW}/${k}" ] || continue
+
+        ln=$(printf '%s\n' "${pool_list}" | grep -n "^${k}$" | head -1 | cut -d: -f1)
+        [ -z "${ln}" ] && continue
+        idx=$(printf '%s\n' "${mnt_list}" | sed -n "${ln}p")
+        [ -z "${idx}" ] && continue
+
+        conf="${confdir}/smb.conf.${masked}.${alias}-${masked}"
+        if [ ! -f "${conf}" ]; then
+            {
+                echo "[${alias}-${masked}]"
+                echo "    path=${idx}/data"
+                echo "    valid users=${un_tmp}"
+                echo "    available=yes"
+                echo "    browseable=yes"
+                echo "    writable=yes"
+                echo "    hide unreadable=no"
+                echo "    include=${SERVICE_DIR}/user.share.conf"
+            } > "${conf}"
+            chmod 644 "${conf}"
+        fi
+
+        # append to the staged include list (idempotent)
+        inc="include=${conf}"
+        if [ -f "${staged}" ] && ! grep -qF "${inc}" "${staged}" 2>/dev/null; then
+            echo "${inc}" >> "${staged}"
+        fi
+    done
+}
+HELPER
+chmod +x /usr/local/sbin/smb-size-alias.sh
+
+================================================================================
+STEP 2 - hook it into the share-generation flow
+================================================================================
+#
+# In the vendor's env file (the one that defines the share-generation
+# function), add TWO lines directly after the generator call.
+#
+# The generator call looks like:
+#
+#     ${sbin_smb} -c "${base_dir}/cfg.json" -n true -u "${un_tmp}" -q "${qcName}"
+#
+# Insert immediately after it:
+#
+#     . /usr/local/sbin/smb-size-alias.sh
+#     add_size_alias_shares "${un_tmp}" "${qcName}"
+#
+# CRITICAL: it must come AFTER the generator call. The generator rewrites the
+# staged include list; calling the helper before that would have the alias
+# include line overwritten again.
+
+================================================================================
+STEP 3 - configure the paths for your device
+================================================================================
+#
+# Determine the right values:
+#
+#   SERVICE_DIR    the vendor's samba service directory
+#                  (contains smb.conf.d/, env*.sh, realstart.sh)
+#   POOL_REGISTRY  JSON array of pool keys, e.g. ["sata11","sata12"]
+#   MOUNT_REGISTRY JSON array of mount points, same order as POOL_REGISTRY
+#   MERGED_VIEW    directory containing one subdir per pool key
+#   USER_DB        sqlite db with a user table; the label JSON lives in
+#                  a per-user column holding {"pn":[{"k":"...","n":"..."}]}
+#   PREF_COLUMN    the name of that column
+#   STAGED_DIR     where the generator stages the include list per user
+#
+# Example (vendor-specific, adjust for your device):
+#
+#   export SERVICE_DIR=/opt/vendor/smb
+#   export POOL_REGISTRY=/tmp/vendor-pool-registry
+#   export MOUNT_REGISTRY=/tmp/vendor-mount-registry
+#   export MERGED_VIEW=/tmp/vendor-merged-view
+#   export USER_DB=/opt/vendor/db/user.db
+#   export PREF_COLUMN=col4
+#   export STAGED_DIR=/tmp/tpl
+#
+# Put these in /usr/local/sbin/smb-size-alias.sh (they are already read from
+# the environment with those defaults), or export them from the service
+# start script.
